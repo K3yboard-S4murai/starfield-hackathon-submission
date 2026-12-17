@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/royli/starfield-buildathon-2026",
+  "sessions": 19,
+  "models": {
+    "qwen4-35b-a3b-gsq-rco-iq2_s-abliterated": {
+      "input": 3217556,
+      "cache_write": 0,
+      "cache_read": 108341760,
+      "output": 465495,
+      "first": "2026-12-16T04:03:34.306000+00:00",
+      "last": "2026-12-16T23:42:11.889000+00:00",
+      "sessions": 19
+    }
+  }
+}

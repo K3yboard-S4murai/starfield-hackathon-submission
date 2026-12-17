@@ -1,0 +1,1251 @@
+"""Exposure — stage 1 service.
+
+Python stdlib only: http.server.ThreadingHTTPServer + sqlite3. State is a SQLite
+database on the container disk (WAL, synchronous FULL), committed before every
+answer, so a restart that gives the process no chance to shut down loses nothing.
+
+Request pipeline (spec §4): token, caller permission, path ids, body, idempotency
+repeat (§12), stale_time (§3), then the state the request needs. Days come from
+requests only; the highest accepted day rises only with a 200 or 201.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
+BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))          # spec §9
+FORMAT = "exposure-stage1/1"
+KEY_MAX = 200                                            # spec §12: 1..200 chars
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS teams (team_id TEXT PRIMARY KEY, token TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (token TEXT PRIMARY KEY, caller TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS token_history (
+    token TEXT PRIMARY KEY, caller TEXT NOT NULL, day INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS deployments (
+    deployment_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
+    criticality INTEGER NOT NULL, windows TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deploy_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    day INTEGER NOT NULL, criticality INTEGER, windows TEXT);
+CREATE TABLE IF NOT EXISTS releases (
+    package TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL,
+    PRIMARY KEY (package, version));
+CREATE TABLE IF NOT EXISTS advisories (
+    advisory_id TEXT PRIMARY KEY, package TEXT NOT NULL, ranges TEXT NOT NULL,
+    severity INTEGER NOT NULL, likelihood INTEGER NOT NULL,
+    published_day INTEGER NOT NULL, exploited_day INTEGER);
+CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    day INTEGER NOT NULL, packages TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exposures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    advisory_id TEXT NOT NULL, opened_day INTEGER NOT NULL, fix_by INTEGER NOT NULL,
+    closed_day INTEGER);
+CREATE TABLE IF NOT EXISTS plans (
+    day INTEGER PRIMARY KEY, slots INTEGER NOT NULL, upgrades TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS idempotency (
+    caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL,
+    body_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (caller, key));
+"""
+
+
+class HttpError(Exception):
+    """A response the pipeline raises; the first failure is the response."""
+
+    def __init__(self, status: int, code: str, message: str = ""):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+    def body(self) -> dict:
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+# ---- validation ------------------------------------------------------------------------
+
+def is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def bad(message: str):
+    raise HttpError(422, "validation_failed", message)
+
+
+def check_version(value, what="version"):
+    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
+        bad(f"{what} is not a version: {value!r}")
+    return value
+
+
+def version_tuple(value: str):
+    return tuple(int(part) for part in VERSION_RE.fullmatch(value).groups())
+
+
+def check_name(value):
+    if not isinstance(value, str) or not NAME_RE.fullmatch(value):
+        bad(f"not a package name: {value!r}")
+
+
+def check_id(value):
+    if not isinstance(value, str) or not ID_RE.fullmatch(value):
+        bad(f"not an id: {value!r}")
+
+
+def check_day(value):
+    if not is_int(value) or value < 0:
+        bad("day must be an integer of 0 or more")
+    return value
+
+
+def exact_fields(obj, allowed, what):
+    if not isinstance(obj, dict):
+        bad(f"{what} must be an object")
+    extra = sorted(set(obj) - set(allowed))
+    if extra:
+        bad(f"{what}: unexpected field(s) {extra}")
+    for name in allowed:
+        if name not in obj:
+            bad(f"{what}: missing {name!r}")
+    return obj
+
+
+def check_windows(value, what="windows"):
+    if not isinstance(value, list) or not value:
+        bad(f"{what} must be a non-empty list")
+    for day in value:
+        if not is_int(day) or not 0 <= day <= 6:
+            bad(f"{what} entries must be integers 0 to 6")
+    if len(set(value)) != len(value):
+        bad(f"{what} must hold distinct days")
+    return list(value)
+
+
+def check_ranges(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 10:
+        bad("ranges must hold 1 to 10 ranges")
+    out = []
+    for one in value:
+        exact_fields(one, {"introduced", "fixed"}, "range")
+        introduced, fixed = one["introduced"], one["fixed"]
+        if introduced is not None:
+            check_version(introduced, "introduced")
+        if fixed is not None:
+            check_version(fixed, "fixed")
+        if introduced is not None and fixed is not None \
+                and version_tuple(introduced) >= version_tuple(fixed):
+            bad("introduced must be older than fixed")
+        out.append({"introduced": introduced, "fixed": fixed})
+    return out
+
+
+def inside(vt, ranges) -> bool:
+    """Whether a version tuple lies inside any range (spec §3)."""
+    return any((r["introduced"] is None or vt >= version_tuple(r["introduced"]))
+               and (r["fixed"] is None or vt < version_tuple(r["fixed"]))
+               for r in ranges)
+
+
+def fix_by(opened_day: int, severity: int) -> int:
+    return opened_day + next(days for floor, days in BANDS if severity >= floor)
+
+
+# ---- the service ------------------------------------------------------------------------
+
+class Service:
+    def __init__(self, db_path: str):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    # ---- meta and lookups -------------------------------------------------------------
+
+    def max_day(self) -> int:
+        row = self.db.execute("SELECT v FROM meta WHERE k='max_day'").fetchone()
+        return int(row[0]) if row else 0
+
+    def set_max_day(self, day: int):
+        self.db.execute("INSERT INTO meta (k, v) VALUES ('max_day', ?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(day),))
+
+    def caller_for(self, token: str):
+        row = self.db.execute("SELECT caller FROM tokens WHERE token=?", (token,)).fetchone()
+        return row[0] if row else None
+
+    def deployment(self, deployment_id: str):
+        row = self.db.execute(
+            "SELECT deployment_id, team_id, criticality, windows FROM deployments "
+            "WHERE deployment_id=?", (deployment_id,)).fetchone()
+        if row is None:
+            return None
+        return {"deployment_id": row[0], "team_id": row[1], "criticality": row[2],
+                "windows": json.loads(row[3])}
+
+    def advisory(self, advisory_id: str):
+        row = self.db.execute(
+            "SELECT advisory_id, package, ranges, severity, likelihood, "
+            "published_day, exploited_day FROM advisories WHERE advisory_id=?",
+            (advisory_id,)).fetchone()
+        if row is None:
+            return None
+        return {"advisory_id": row[0], "package": row[1], "ranges": json.loads(row[2]),
+                "severity": row[3], "likelihood": row[4], "published_day": row[5],
+                "exploited_day": row[6]}
+
+    def latest_scans(self):
+        """deployment_id -> (day, {package: version}) from the latest scan of each."""
+        rows = self.db.execute(
+            "SELECT s.deployment_id, s.day, s.packages FROM scans s "
+            "JOIN (SELECT deployment_id, MAX(id) AS last FROM scans "
+            "GROUP BY deployment_id) x ON x.deployment_id = s.deployment_id").fetchall()
+        return {dep: (day, {entry["package"]: entry["version"]
+                            for entry in json.loads(packages)})
+                for dep, day, packages in rows}
+
+    def advisories_by_package(self):
+        by_package = {}
+        for advisory_id, package in self.db.execute(
+                "SELECT advisory_id, package FROM advisories").fetchall():
+            by_package.setdefault(package, []).append(advisory_id)
+        return by_package
+
+    def advisories_all(self):
+        return {row["advisory_id"]: row for row in
+                (self.advisory(i) for i, in self.db.execute(
+                    "SELECT advisory_id FROM advisories").fetchall())}
+
+    def released_versions(self, package: str):
+        return [row[0] for row in self.db.execute(
+            "SELECT version FROM releases WHERE package=?", (package,)).fetchall()]
+
+    def is_released(self, package: str, version: str) -> bool:
+        return self.db.execute("SELECT 1 FROM releases WHERE package=? AND version=?",
+                               (package, version)).fetchone() is not None
+
+    def deployment_team(self, team_id: str):
+        return self.db.execute("SELECT 1 FROM teams WHERE team_id=?",
+                               (team_id,)).fetchone() is not None
+
+    # ---- deployment record -------------------------------------------------------------
+
+    def deployment_record(self, deployment_id: str) -> dict:
+        dep = self.deployment(deployment_id)
+        latest = self.latest_scans()
+        day, packages = latest.get(deployment_id, (None, {}))
+        return {**dep,
+                "packages": [{"package": p, "version": v}
+                             for p, v in sorted(packages.items())],
+                "last_scan_day": day}
+
+    # ---- exposures ----------------------------------------------------------------------
+
+    def open_exposures(self):
+        return self.db.execute(
+            "SELECT deployment_id, advisory_id, fix_by FROM exposures "
+            "WHERE closed_day IS NULL").fetchall()
+
+    def _open_ids(self, deployment_id: str):
+        return {row[0] for row in self.db.execute(
+            "SELECT advisory_id FROM exposures WHERE deployment_id=? "
+            "AND closed_day IS NULL", (deployment_id,)).fetchall()}
+
+    def recompute(self, deployment_ids, day: int):
+        """Close and open exposures for the given deployments after a scan (spec §9)."""
+        advisories = {a["advisory_id"]: a for a in self.advisories_all().values()}
+        by_package = self.advisories_by_package()
+        latest = self.latest_scans()
+        for deployment_id in deployment_ids:
+            running = latest.get(deployment_id, (None, {}))[1]
+            held = set()
+            for package, running_version in running.items():
+                vt = version_tuple(running_version)
+                for advisory_id in by_package.get(package, ()):
+                    if inside(vt, advisories[advisory_id]["ranges"]):
+                        held.add(advisory_id)
+            open_ids = self._open_ids(deployment_id)
+            for advisory_id in open_ids - held:
+                self.db.execute("UPDATE exposures SET closed_day=? WHERE deployment_id=? "
+                               "AND advisory_id=? AND closed_day IS NULL",
+                                (day, deployment_id, advisory_id))
+            for advisory_id in held - open_ids:
+                advisory = advisories[advisory_id]
+                self.db.execute(
+                    "INSERT INTO exposures (deployment_id, advisory_id, opened_day, "
+                    "fix_by, closed_day) VALUES (?,?,?,?,NULL)",
+                    (deployment_id, advisory_id, day, fix_by(day, advisory["severity"])))
+
+    def on_publication(self, advisory: dict, day: int):
+        """Open exposures for every deployment that runs the advisory's package inside
+        one of its ranges, as of the publication day (spec §9)."""
+        latest = self.latest_scans()
+        ranges = advisory["ranges"]
+        for deployment_id, (_, packages) in latest.items():
+            running = packages.get(advisory["package"])
+            if running is None:
+                continue
+            if inside(version_tuple(running), ranges) \
+                    and advisory["advisory_id"] not in self._open_ids(deployment_id):
+                self.db.execute(
+                    "INSERT INTO exposures (deployment_id, advisory_id, opened_day, "
+                    "fix_by, closed_day) VALUES (?,?,?,?,NULL)",
+                    (deployment_id, advisory["advisory_id"], day,
+                     fix_by(day, advisory["severity"])))
+
+    # ---- the plan (§14 starting policy) --------------------------------------------------
+
+    def make_plan(self, day: int, slots: int):
+        deployments = {row["deployment_id"]: row for row in
+                       (self.deployment(i) for i, in self.db.execute(
+                           "SELECT deployment_id FROM deployments").fetchall())}
+        latest = self.latest_scans()
+        advisories = {a["advisory_id"]: a for a in self.advisories_all().values()}
+        candidates = []
+        for deployment_id, advisory_id, fix_by_day in self.open_exposures():
+            dep = deployments.get(deployment_id)
+            if dep is None or day % 7 not in dep["windows"]:
+                continue
+            advisory = advisories[advisory_id]
+            running = latest.get(deployment_id, (None, {}))[1].get(advisory["package"])
+            if running is None:
+                continue
+            running_vt = version_tuple(running)
+            closers = sorted((version_tuple(v), v)
+                             for v in self.released_versions(advisory["package"])
+                             if version_tuple(v) > running_vt
+                             and not inside(version_tuple(v), advisory["ranges"]))
+            if not closers:
+                continue
+            exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+            weight = (dep["criticality"] * advisory["severity"]
+                      * (10 if exploited else 1) * (5 if day > fix_by_day else 1))
+            candidates.append((-weight, deployment_id, advisory_id, advisory, closers[0][1]))
+        candidates.sort(key=lambda c: (c[0], c[1], c[2]))
+        upgrades, done = [], set()
+        for _, deployment_id, advisory_id, advisory, target in candidates:
+            if len(upgrades) >= slots:
+                break
+            if (deployment_id, advisory["package"]) in done:
+                continue
+            upgrades.append({"deployment_id": deployment_id,
+                             "package": advisory["package"], "version": target})
+            done.add((deployment_id, advisory["package"]))
+        return upgrades
+
+    # ---- listing ------------------------------------------------------------------------
+
+    def exposure_rows(self, team_id: str | None, deployment_id: str | None):
+        latest = self.latest_scans()
+        advisories = {a["advisory_id"]: a for a in self.advisories_all().values()}
+        max_day = self.max_day()
+        rows = []
+        for deployment_id_, advisory_id, fix_by_day in self.open_exposures():
+            dep = self.deployment(deployment_id_)
+            if team_id is not None and dep["team_id"] != team_id:
+                continue
+            if deployment_id is not None and deployment_id_ != deployment_id:
+                continue
+            advisory = advisories[advisory_id]
+            rows.append({"deployment_id": deployment_id_, "advisory_id": advisory_id,
+                         "package": advisory["package"],
+                         "version": latest.get(deployment_id_, (None, {}))[1].get(advisory["package"]),
+                         "opened_day": None, "fix_by": fix_by_day,
+                         "exploited": advisory["exploited_day"] is not None,
+                         "overdue": max_day > fix_by_day})
+        # opened_day is not in the query above; fill it
+        opened = {(d, a): o for d, a, o in self.db.execute(
+            "SELECT deployment_id, advisory_id, opened_day FROM exposures "
+            "WHERE closed_day IS NULL").fetchall()}
+        for row in rows:
+            row["opened_day"] = opened[(row["deployment_id"], row["advisory_id"])]
+        rows.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
+        return rows
+
+    # ---- reset, export, import ---------------------------------------------------------
+
+    def reset(self, body: dict):
+        exact_fields(body, {"teams", "deployments", "feed_token", "scanner_token",
+                            "ops_token"}, "reset body")
+        teams = body["teams"]
+        if not isinstance(teams, list):
+            bad("teams must be a list")
+        team_ids, tokens = set(), set()
+        for team in teams:
+            exact_fields(team, {"team_id", "token"}, "team")
+            check_id(team["team_id"])
+            if team["team_id"] in team_ids:
+                bad(f"duplicate team id {team['team_id']!r}")
+            token = team["token"]
+            if not isinstance(token, str) or not token:
+                bad("team token must be a non-empty string")
+            if token in tokens:
+                bad("tokens must be unique")
+            team_ids.add(team["team_id"])
+            tokens.add(token)
+        deployments = body["deployments"]
+        if not isinstance(deployments, list):
+            bad("deployments must be a list")
+        dep_ids = set()
+        for dep in deployments:
+            exact_fields(dep, {"deployment_id", "team_id", "criticality", "windows"},
+                         "deployment")
+            check_id(dep["deployment_id"])
+            if dep["deployment_id"] in dep_ids:
+                bad(f"duplicate deployment id {dep['deployment_id']!r}")
+            if dep["team_id"] not in team_ids:
+                bad(f"unknown team {dep['team_id']!r}")
+            if not is_int(dep["criticality"]) or not 1 <= dep["criticality"] <= 5:
+                bad("criticality must be an integer from 1 to 5")
+            check_windows(dep["windows"])
+            dep_ids.add(dep["deployment_id"])
+        for key in ("feed_token", "scanner_token", "ops_token"):
+            token = body[key]
+            if not isinstance(token, str) or not token:
+                bad(f"{key} must be a non-empty string")
+            if token in tokens:
+                bad("tokens must be unique")
+            tokens.add(token)
+        self._wipe()
+        for team in teams:
+            self.db.execute("INSERT INTO teams (team_id, token) VALUES (?,?)",
+                            (team["team_id"], team["token"]))
+            self.db.execute("INSERT INTO tokens (token, caller) VALUES (?,?)",
+                            (team["token"], f"team:{team['team_id']}"))
+            self.db.execute("INSERT INTO token_history (token, caller, day) "
+                            "VALUES (?,?,0)", (team["token"], f"team:{team['team_id']}"))
+        for dep in deployments:
+            self.db.execute("INSERT INTO deployments VALUES (?,?,?,?)",
+                            (dep["deployment_id"], dep["team_id"], dep["criticality"],
+                             json.dumps(dep["windows"])))
+            self.db.execute("INSERT INTO deploy_changes "
+                            "(deployment_id, day, criticality, windows) VALUES (?,?,?,?)",
+                            (dep["deployment_id"], 0, dep["criticality"],
+                             json.dumps(dep["windows"])))
+        for role in ("feed", "scanner", "ops"):
+            self.db.execute("INSERT INTO tokens (token, caller) VALUES (?,?)",
+                            (body[f"{role}_token"], role))
+            self.db.execute("INSERT INTO token_history (token, caller, day) "
+                            "VALUES (?,?,0)", (body[f"{role}_token"], role))
+        self.set_max_day(0)
+
+    def _wipe(self):
+        for table in ("meta", "teams", "tokens", "token_history", "deployments",
+                      "deploy_changes", "releases", "advisories", "scans", "exposures",
+                      "plans", "idempotency"):
+            self.db.execute(f"DELETE FROM {table}")
+
+    def export(self) -> dict:
+        def rows(sql, *args):
+            return self.db.execute(sql, args).fetchall()
+        role_tokens = {role: self.db.execute("SELECT token FROM tokens WHERE caller=?",
+                                             (role,)).fetchone()[0]
+                       for role in ("feed", "scanner", "ops")}
+        return {
+            "format": FORMAT,
+            "max_day": self.max_day(),
+            "teams": [{"team_id": t, "token": k}
+                      for t, k in rows("SELECT team_id, token FROM teams")],
+            "deployments": [{"deployment_id": d, "team_id": t, "criticality": c,
+                             "windows": json.loads(w)}
+                            for d, t, c, w in rows(
+                                "SELECT deployment_id, team_id, criticality, windows "
+                                "FROM deployments")],
+            "role_tokens": role_tokens,
+            "token_history": [{"token": t, "caller": c, "day": d}
+                              for t, c, d in rows(
+                                  "SELECT token, caller, day FROM token_history")],
+            "releases": [{"package": p, "version": v, "day": d}
+                         for p, v, d in rows("SELECT package, version, day FROM releases")],
+            "advisories": [{"advisory_id": a, "package": p, "ranges": json.loads(r),
+                            "severity": s, "likelihood": l, "published_day": pd,
+                            "exploited_day": ed}
+                           for a, p, r, s, l, pd, ed in rows(
+                               "SELECT advisory_id, package, ranges, severity, likelihood, "
+                               "published_day, exploited_day FROM advisories")],
+            "scans": [{"deployment_id": d, "day": day, "packages": json.loads(p)}
+                      for d, day, p in rows(
+                          "SELECT deployment_id, day, packages FROM scans")],
+            "changes": [{"deployment_id": d, "day": day, "criticality": c,
+                         "windows": json.loads(w) if w is not None else None}
+                        for d, day, c, w in rows(
+                            "SELECT deployment_id, day, criticality, windows "
+                            "FROM deploy_changes")],
+            "exposures": [{"deployment_id": d, "advisory_id": a, "opened_day": o,
+                           "fix_by": f, "closed_day": c}
+                          for d, a, o, f, c in rows(
+                              "SELECT deployment_id, advisory_id, opened_day, fix_by, "
+                              "closed_day FROM exposures")],
+            "plans": [{"day": day, "slots": s, "upgrades": json.loads(u)}
+                      for day, s, u in rows("SELECT day, slots, upgrades FROM plans")],
+            "idempotency": [{"caller": c, "key": k, "path": p, "body_hash": h,
+                             "status": st, "body": b}
+                            for c, k, p, h, st, b in rows(
+                                "SELECT caller, key, path, body_hash, status, body "
+                                "FROM idempotency")],
+        }
+
+    def import_document(self, doc):
+        exact_fields(doc, {"format", "max_day", "teams", "deployments", "role_tokens",
+                           "token_history", "releases", "advisories", "scans", "changes",
+                           "exposures", "plans", "idempotency"}, "document")
+        if doc["format"] != FORMAT:
+            bad(f"unknown format {doc['format']!r}")
+        if not is_int(doc["max_day"]) or doc["max_day"] < 0:
+            bad("max_day must be an integer of 0 or more")
+        for team in doc["teams"]:
+            exact_fields(team, {"team_id", "token"}, "team")
+            check_id(team["team_id"])
+            if not isinstance(team["token"], str) or not team["token"]:
+                bad("team token must be a non-empty string")
+        for dep in doc["deployments"]:
+            exact_fields(dep, {"deployment_id", "team_id", "criticality", "windows"},
+                         "deployment")
+            check_id(dep["deployment_id"])
+            if not is_int(dep["criticality"]) or not 1 <= dep["criticality"] <= 5:
+                bad("criticality must be an integer from 1 to 5")
+            check_windows(dep["windows"])
+        for role in ("feed", "scanner", "ops"):
+            token = doc["role_tokens"].get(role) if isinstance(doc["role_tokens"], dict) else None
+            if not isinstance(token, str) or not token:
+                bad(f"role_tokens.{role} must be a non-empty string")
+        for entry in doc["token_history"]:
+            exact_fields(entry, {"token", "caller", "day"}, "token_history entry")
+            if not isinstance(entry["token"], str) or not entry["token"]:
+                bad("token must be a non-empty string")
+            if not isinstance(entry["caller"], str) or not entry["caller"]:
+                bad("caller must be a non-empty string")
+            if not is_int(entry["day"]) or entry["day"] < 0:
+                bad("day must be an integer of 0 or more")
+        for entry in doc["releases"]:
+            exact_fields(entry, {"package", "version", "day"}, "release")
+            check_name(entry["package"])
+            check_version(entry["version"])
+            check_day(entry["day"])
+        for entry in doc["advisories"]:
+            exact_fields(entry, {"advisory_id", "package", "ranges", "severity",
+                                 "likelihood", "published_day", "exploited_day"},
+                         "advisory")
+            check_id(entry["advisory_id"])
+            check_name(entry["package"])
+            check_ranges(entry["ranges"])
+            if not is_int(entry["severity"]) or not 0 <= entry["severity"] <= 100:
+                bad("severity must be an integer from 0 to 100")
+            if not is_int(entry["likelihood"]) or not 0 <= entry["likelihood"] <= 1000:
+                bad("likelihood must be an integer from 0 to 1000")
+            check_day(entry["published_day"])
+            exploited = entry["exploited_day"]
+            if exploited is not None and (not is_int(exploited) or exploited < 0):
+                bad("exploited_day must be null or an integer of 0 or more")
+        for entry in doc["scans"]:
+            exact_fields(entry, {"deployment_id", "day", "packages"}, "scan")
+            check_id(entry["deployment_id"])
+            check_day(entry["day"])
+            packages = entry["packages"]
+            if not isinstance(packages, list):
+                bad("packages must be a list")
+            seen = set()
+            for one in packages:
+                exact_fields(one, {"package", "version"}, "package entry")
+                check_name(one["package"])
+                check_version(one["version"])
+                if one["package"] in seen:
+                    bad("a package is listed twice")
+                seen.add(one["package"])
+        for entry in doc["changes"]:
+            exact_fields(entry, {"deployment_id", "day", "criticality", "windows"},
+                         "change")
+            check_id(entry["deployment_id"])
+            check_day(entry["day"])
+            if entry["criticality"] is not None:
+                if not is_int(entry["criticality"]) or not 1 <= entry["criticality"] <= 5:
+                    bad("criticality must be an integer from 1 to 5")
+            if entry["windows"] is not None:
+                check_windows(entry["windows"])
+        for entry in doc["exposures"]:
+            exact_fields(entry, {"deployment_id", "advisory_id", "opened_day", "fix_by",
+                                 "closed_day"}, "exposure")
+            check_id(entry["deployment_id"])
+            check_id(entry["advisory_id"])
+            check_day(entry["opened_day"])
+            check_day(entry["fix_by"])
+            closed = entry["closed_day"]
+            if closed is not None and (not is_int(closed) or closed < 0):
+                bad("closed_day must be null or an integer of 0 or more")
+        for entry in doc["plans"]:
+            exact_fields(entry, {"day", "slots", "upgrades"}, "plan")
+            check_day(entry["day"])
+            if not is_int(entry["slots"]) or not 0 <= entry["slots"] <= 1000:
+                bad("slots must be an integer from 0 to 1000")
+            if not isinstance(entry["upgrades"], list):
+                bad("upgrades must be a list")
+            for upgrade in entry["upgrades"]:
+                exact_fields(upgrade, {"deployment_id", "package", "version"}, "upgrade")
+                check_id(upgrade["deployment_id"])
+                check_name(upgrade["package"])
+                check_version(upgrade["version"])
+        for entry in doc["idempotency"]:
+            exact_fields(entry, {"caller", "key", "path", "body_hash", "status", "body"},
+                         "idempotency entry")
+            for name in ("caller", "key", "path", "body_hash"):
+                if not isinstance(entry[name], str) or not entry[name]:
+                    bad(f"{name} must be a non-empty string")
+            if not is_int(entry["status"]) or not 200 <= entry["status"] <= 599:
+                bad("status must be an integer")
+            if not isinstance(entry["body"], str):
+                bad("body must be a string")
+        # apply
+        self._wipe()
+        for team in doc["teams"]:
+            self.db.execute("INSERT INTO teams (team_id, token) VALUES (?,?)",
+                            (team["team_id"], team["token"]))
+        for role in ("feed", "scanner", "ops"):
+            self.db.execute("INSERT INTO tokens (token, caller) VALUES (?,?)",
+                            (doc["role_tokens"][role], role))
+        for team in doc["teams"]:
+            self.db.execute("INSERT INTO tokens (token, caller) VALUES (?,?)",
+                            (team["token"], f"team:{team['team_id']}"))
+        for entry in doc["token_history"]:
+            self.db.execute("INSERT INTO token_history (token, caller, day) "
+                            "VALUES (?,?,?)",
+                            (entry["token"], entry["caller"], entry["day"]))
+        for entry in doc["releases"]:
+            self.db.execute("INSERT INTO releases (package, version, day) VALUES (?,?,?)",
+                            (entry["package"], entry["version"], entry["day"]))
+        for entry in doc["advisories"]:
+            self.db.execute("INSERT INTO advisories VALUES (?,?,?,?,?,?,?)",
+                            (entry["advisory_id"], entry["package"],
+                             json.dumps(entry["ranges"]), entry["severity"],
+                             entry["likelihood"], entry["published_day"],
+                             entry["exploited_day"]))
+        for entry in doc["scans"]:
+            self.db.execute("INSERT INTO scans (deployment_id, day, packages) "
+                            "VALUES (?,?,?)",
+                            (entry["deployment_id"], entry["day"],
+                             json.dumps(entry["packages"])))
+        for entry in doc["changes"]:
+            self.db.execute("INSERT INTO deploy_changes "
+                            "(deployment_id, day, criticality, windows) VALUES (?,?,?,?)",
+                            (entry["deployment_id"], entry["day"], entry["criticality"],
+                             json.dumps(entry["windows"]) if entry["windows"] is not None
+                             else None))
+        for entry in doc["exposures"]:
+            self.db.execute("INSERT INTO exposures (deployment_id, advisory_id, opened_day, "
+                            "fix_by, closed_day) VALUES (?,?,?,?,?)",
+                            (entry["deployment_id"], entry["advisory_id"],
+                             entry["opened_day"], entry["fix_by"], entry["closed_day"]))
+        for dep in doc["deployments"]:
+            self.db.execute("INSERT INTO deployments VALUES (?,?,?,?)",
+                            (dep["deployment_id"], dep["team_id"], dep["criticality"],
+                             json.dumps(dep["windows"])))
+        for entry in doc["plans"]:
+            self.db.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?,?,?)",
+                            (entry["day"], entry["slots"], json.dumps(entry["upgrades"])))
+        for entry in doc["idempotency"]:
+            self.db.execute("INSERT INTO idempotency VALUES (?,?,?,?,?,?)",
+                            (entry["caller"], entry["key"], entry["path"],
+                             entry["body_hash"], entry["status"], entry["body"]))
+        self.set_max_day(doc["max_day"])
+
+
+# ---- the HTTP handler --------------------------------------------------------------------
+
+ROUTES = [
+    ("GET", re.compile(r"/health\Z"), "health", ()),
+    ("GET", re.compile(r"/_test/export\Z"), "export", ()),
+    ("POST", re.compile(r"/_test/reset\Z"), "reset", ()),
+    ("POST", re.compile(r"/_test/import\Z"), "import", ()),
+    ("POST", re.compile(r"/tokens\Z"), "tokens", ()),
+    ("POST", re.compile(r"/releases\Z"), "releases", ()),
+    ("POST", re.compile(r"/advisories\Z"), "advisories", ()),
+    ("POST", re.compile(r"/advisories/([^/]+)/exploited\Z"), "exploited", (1,)),
+    ("GET", re.compile(r"/advisories/([^/]+)\Z"), "advisory", (1,)),
+    ("POST", re.compile(r"/deployments/([^/]+)/scans\Z"), "scans", (1,)),
+    ("GET", re.compile(r"/deployments/([^/]+)\Z"), "deployment", (1,)),
+    ("POST", re.compile(r"/deployments/([^/]+)/changes\Z"), "changes", (1,)),
+    ("GET", re.compile(r"/exposures\Z"), "exposures", ()),
+    ("POST", re.compile(r"/plans\Z"), "plans", ()),
+    ("GET", re.compile(r"/summary\Z"), "summary", ()),
+]
+
+PERMITTED = {
+    "tokens": ("ops",),
+    "releases": ("feed",),
+    "advisories": ("feed",),
+    "exploited": ("feed",),
+    "advisory": ("ops",),
+    "scans": ("scanner",),
+    "deployment": ("team", "ops"),
+    "changes": ("ops",),
+    "exposures": ("team", "ops"),
+    "plans": ("ops",),
+    "summary": ("ops",),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    service: Service = None
+    protocol_version = "HTTP/1.1"
+    server_version = "exposure"
+
+    def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    # ---- plumbing ---------------------------------------------------------------------
+
+    def _write(self, status: int, text: str | None):
+        data = text.encode() if text else b""
+        self.send_response(status)
+        if data:
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+        else:
+            self.send_header("Content-Length", "0")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def _read_raw(self) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _parse(self, raw: bytes):
+        if not raw:
+            bad("a request body is required")
+        try:
+            return json.loads(raw)
+        except ValueError:
+            bad("the body is not valid JSON")
+
+    def _parse_body(self):
+        return self._parse(self._read_raw())
+
+    def _authenticate(self):
+        header = self.headers.get("Authorization")
+        if not header:
+            raise HttpError(401, "unauthenticated", "no Authorization header")
+        parts = header.split(" ", 1)
+        if len(parts) != 2 or parts[0] != "Bearer" or not parts[1]:
+            raise HttpError(401, "unauthenticated", "Authorization is not a bearer token")
+        caller = self.service.caller_for(parts[1])
+        if caller is None:
+            raise HttpError(401, "unauthenticated", "unknown token")
+        return caller
+
+    @staticmethod
+    def _caller_type(caller: str) -> str:
+        return "team" if caller.startswith("team:") else caller
+
+    def _trace(self, *parts):
+        if os.environ.get("EXPOSURE_DEBUG"):
+            import sys
+            print(*parts, file=sys.stderr, flush=True)
+
+    def _handle(self, method: str):
+        parsed = urlparse(self.path)
+        path, query = parsed.path, parse_qs(parsed.query)
+        self._trace("==>", method, path)
+        for route_method, pattern, name, groups in ROUTES:
+            if route_method != method:
+                continue
+            found = pattern.fullmatch(path)
+            if found:
+                try:
+                    self._dispatch(name, found.groups(groups), query, path)
+                    self._trace("<== dispatched", name)
+                except HttpError as error:
+                    self._trace("<== http-error", error.status, error.code)
+                    self._write(error.status, json.dumps(error.body()))
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    import sys
+                    import traceback
+                    self._trace("<== exception", repr(error))
+                    traceback.print_exc(file=sys.stderr)
+                    self._write(500, json.dumps(
+                        {"error": {"code": "internal_error", "message": str(error)[:200]}}))
+                return
+        self._trace("<== no route", method, path)
+        self._write(404, json.dumps(
+            {"error": {"code": "not_found", "message": f"no route for {method} {path}"}}))
+
+    def _dispatch(self, name: str, ids, query, path):
+        service = self.service
+        if name == "health":
+            self._write(200, json.dumps({"status": "ok"}))
+            return
+        if name == "export":
+            with service.lock:
+                self._write(200, json.dumps(service.export()))
+            return
+        if name == "reset":
+            body = self._parse_body()
+            with service.lock:
+                try:
+                    service.reset(body)
+                    service.db.commit()
+                except HttpError:
+                    service.db.rollback()
+                    raise
+            self._write(204, None)
+            return
+        if name == "import":
+            body = self._parse_body()
+            with service.lock:
+                try:
+                    service.import_document(body)
+                    service.db.commit()
+                except HttpError:
+                    service.db.rollback()
+                    raise
+            self._write(204, None)
+            return
+
+        # ---- authenticated routes ------------------------------------------------------
+        self._trace("dispatch:", name, "reading body")
+        raw = self._read_raw()
+        self._trace("dispatch:", name, "body read", len(raw))
+        with service.lock:
+            self._trace("dispatch:", name, "locked; authenticating")
+            caller = self._authenticate()
+            self._trace("dispatch:", name, "caller", caller)
+            kind = self._caller_type(caller)
+            if kind not in PERMITTED[name]:
+                raise HttpError(403, "forbidden", f"{kind} may not make this call")
+            if ids:
+                path_id = ids[0]
+                if name in ("exploited", "advisory"):
+                    if not ID_RE.fullmatch(path_id) or service.advisory(path_id) is None:
+                        raise HttpError(404, "not_found", f"no advisory {path_id!r}")
+                else:
+                    if not ID_RE.fullmatch(path_id) or service.deployment(path_id) is None:
+                        raise HttpError(404, "not_found", f"no deployment {path_id!r}")
+            self._run(name, ids, query, raw, caller, path)
+
+    # ---- the idempotent POST pipeline ---------------------------------------------------
+
+    def _run(self, name: str, ids, query, raw: bytes, caller: str, path: str):
+        if name in ("deployment", "advisory"):
+            self._get_one(name, ids, query, caller)
+            return
+        if name == "exposures":
+            self._list_exposures(query, caller)
+            return
+        if name == "summary":
+            self._summary()
+            return
+        # POST surfaces: body, key, idempotency, stale_time, state.
+        self._trace("run:", name, "parsing body")
+        body = self._parse(raw)
+        parsed = self._validate(name, ids, body)
+        key = self.headers.get("Idempotency-Key")
+        self._trace("run:", name, "body parsed; key", key)
+        if key is None or not 1 <= len(key) <= KEY_MAX:
+            raise HttpError(422, "validation_failed",
+                            "Idempotency-Key must hold 1 to 200 characters")
+        status, text = self._idempotent(caller, path, key, body,
+                                        lambda: self._mutate(name, ids, parsed))
+        self._trace("run:", name, "idempotent done", status)
+        service = self.service
+        service.db.commit()
+        self._trace("run:", name, "committed; writing")
+        self._write(status, text)
+        self._trace("run:", name, "written")
+
+    def _idempotent(self, caller: str, path: str, key: str, body, run):
+        service = self.service
+        body_hash = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        row = service.db.execute(
+            "SELECT path, body_hash, status, body FROM idempotency "
+            "WHERE caller=? AND key=?", (caller, key)).fetchone()
+        if row is not None:
+            if row[0] == path and row[1] == body_hash:
+                return row[2], row[3]            # the first response again, unchanged
+            raise HttpError(409, "idempotency_key_reuse",
+                            "the key was used with a different body or path")
+        try:
+            status, payload = run()
+            text = json.dumps(payload, separators=(",", ":"))
+        except HttpError as error:
+            status, text = error.status, json.dumps(error.body(), separators=(",", ":"))
+        service.db.execute(
+            "INSERT INTO idempotency (caller, key, path, body_hash, status, body) "
+            "VALUES (?,?,?,?,?,?)", (caller, key, path, body_hash, status, text))
+        return status, text
+
+    # ---- GET surfaces --------------------------------------------------------------------
+
+    def _get_one(self, name, ids, query, caller):
+        service = self.service
+        if name == "advisory":
+            advisory = service.advisory(ids[0])
+            self._write(200, json.dumps({"advisory": advisory}))
+            return
+        deployment_id = ids[0]
+        dep = service.deployment(deployment_id)
+        if self._caller_type(caller) == "team" and dep["team_id"] != caller[5:]:
+            raise HttpError(404, "not_found", f"no deployment {deployment_id!r}")
+        self._write(200, json.dumps({"deployment": service.deployment_record(deployment_id)}))
+
+    def _list_exposures(self, query, caller):
+        service = self.service
+        team_id = caller[5:] if self._caller_type(caller) == "team" else None
+        deployment_id = query.get("deployment_id", [None])[0]
+        if deployment_id is not None:
+            dep = service.deployment(deployment_id)
+            if dep is None or (team_id is not None and dep["team_id"] != team_id):
+                raise HttpError(404, "not_found", f"no deployment {deployment_id!r}")
+        limit = 100
+        raw_limit = query.get("limit", [None])[0]
+        if raw_limit is not None:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                raise HttpError(422, "validation_failed", "limit must be an integer")
+            if not 1 <= limit <= 500:
+                raise HttpError(422, "validation_failed", "limit must be from 1 to 500")
+        after = query.get("after", [None])[0]
+        cursor = None
+        if after is not None:
+            parts = after.split("/")
+            if len(parts) != 2 or not all(ID_RE.fullmatch(part) for part in parts):
+                raise HttpError(422, "validation_failed",
+                                "after must be <deployment_id>/<advisory_id>")
+            cursor = tuple(parts)
+        rows = service.exposure_rows(team_id, deployment_id)
+        if cursor is not None:
+            rows = [row for row in rows
+                    if (row["deployment_id"], row["advisory_id"]) > cursor]
+        has_more = len(rows) > limit
+        self._write(200, json.dumps({"exposures": rows[:limit], "has_more": has_more}))
+
+    def _summary(self):
+        service = self.service
+        max_day = service.max_day()
+        advisories = {a["advisory_id"]: a for a in service.advisories_all().values()}
+        deployments = {d["deployment_id"]: d for d in
+                       (service.deployment(i) for i, in service.db.execute(
+                           "SELECT deployment_id FROM deployments").fetchall())}
+        risk = overdue = exploited_open = 0
+        count = 0
+        for deployment_id, advisory_id, fix_by_day in service.open_exposures():
+            count += 1
+            advisory = advisories[advisory_id]
+            if max_day > fix_by_day:
+                overdue += 1
+            if advisory["exploited_day"] is not None:
+                exploited_open += 1
+            risk += (deployments[deployment_id]["criticality"] * advisory["severity"]
+                     * (10 if advisory["exploited_day"] is not None
+                        and advisory["exploited_day"] <= max_day else 1)
+                     * (5 if max_day > fix_by_day else 1))
+        self._write(200, json.dumps({"day": max_day, "open_exposures": count,
+                                     "overdue": overdue, "exploited_open": exploited_open,
+                                     "risk": risk}))
+
+    # ---- POST state ----------------------------------------------------------------------
+
+    def _validate(self, name: str, ids, body: dict):
+        """The body check of the pipeline: it runs before the idempotency lookup."""
+        validator = {
+            "releases": self._validate_release,
+            "advisories": self._validate_advisory,
+            "exploited": self._validate_exploited,
+            "scans": self._validate_scan,
+            "changes": self._validate_change,
+            "tokens": self._validate_token,
+            "plans": self._validate_plan,
+        }[name]
+        return validator(ids, body)
+
+    def _mutate(self, name: str, ids, parsed: dict):
+        """stale_time, then the state: everything after the idempotency lookup."""
+        mutator = {
+            "releases": self._mutate_release,
+            "advisories": self._mutate_advisory,
+            "exploited": self._mutate_exploited,
+            "scans": self._mutate_scan,
+            "changes": self._mutate_change,
+            "tokens": self._mutate_token,
+            "plans": self._mutate_plan,
+        }[name]
+        return mutator(ids, parsed)
+
+    def _stale(self, day: int):
+        if day < self.service.max_day():
+            raise HttpError(409, "stale_time",
+                            f"day {day} is below the highest accepted day "
+                            f"{self.service.max_day()}")
+
+    def _accept(self, day: int):
+        if day > self.service.max_day():
+            self.service.set_max_day(day)
+
+    def _validate_release(self, ids, body):
+        exact_fields(body, {"package", "version", "day"}, "release")
+        check_name(body["package"])
+        check_version(body["version"])
+        return {"package": body["package"], "version": body["version"],
+                "day": check_day(body["day"])}
+
+    def _mutate_release(self, ids, parsed):
+        service = self.service
+        package, version, day = parsed["package"], parsed["version"], parsed["day"]
+        self._stale(day)
+        if service.is_released(package, version):
+            raise HttpError(409, "already_released",
+                            f"{package} {version} is already released")
+        service.db.execute("INSERT INTO releases (package, version, day) VALUES (?,?,?)",
+                           (package, version, day))
+        self._accept(day)
+        return 201, {"release": {"package": package, "version": version, "day": day}}
+
+    def _validate_advisory(self, ids, body):
+        exact_fields(body, {"advisory_id", "package", "ranges", "severity", "likelihood",
+                            "day"}, "advisory")
+        check_id(body["advisory_id"])
+        check_name(body["package"])
+        ranges = check_ranges(body["ranges"])
+        if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100:
+            raise HttpError(422, "validation_failed",
+                            "severity must be an integer from 0 to 100")
+        if not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000:
+            raise HttpError(422, "validation_failed",
+                            "likelihood must be an integer from 0 to 1000")
+        return {"advisory_id": body["advisory_id"], "package": body["package"],
+                "ranges": ranges, "severity": body["severity"],
+                "likelihood": body["likelihood"], "day": check_day(body["day"])}
+
+    def _mutate_advisory(self, ids, parsed):
+        service = self.service
+        day = parsed["day"]
+        self._stale(day)
+        if service.advisory(parsed["advisory_id"]) is not None:
+            raise HttpError(409, "already_exists",
+                            f"advisory {parsed['advisory_id']!r} already exists")
+        service.db.execute("INSERT INTO advisories VALUES (?,?,?,?,?,?,?)",
+                           (parsed["advisory_id"], parsed["package"],
+                            json.dumps(parsed["ranges"]),
+                            parsed["severity"], parsed["likelihood"], day, None))
+        service.on_publication({"advisory_id": parsed["advisory_id"],
+                               "package": parsed["package"], "ranges": parsed["ranges"],
+                               "severity": parsed["severity"]}, day)
+        self._accept(day)
+        return 201, {"advisory": {"advisory_id": parsed["advisory_id"],
+                                  "package": parsed["package"], "ranges": parsed["ranges"],
+                                  "severity": parsed["severity"],
+                                  "likelihood": parsed["likelihood"],
+                                  "published_day": day, "exploited_day": None}}
+
+    def _validate_exploited(self, ids, body):
+        exact_fields(body, {"day"}, "exploited flag")
+        return {"day": check_day(body["day"])}
+
+    def _mutate_exploited(self, ids, parsed):
+        service = self.service
+        advisory_id = ids[0]
+        day = parsed["day"]
+        self._stale(day)
+        advisory = service.advisory(advisory_id)
+        if advisory["exploited_day"] is not None:
+            raise HttpError(409, "already_exploited",
+                            f"advisory {advisory_id!r} is already flagged")
+        service.db.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=?",
+                           (day, advisory_id))
+        self._accept(day)
+        advisory["exploited_day"] = day
+        return 200, {"advisory": advisory}
+
+    def _validate_scan(self, ids, body):
+        exact_fields(body, {"day", "packages"}, "scan")
+        day = check_day(body["day"])
+        packages = body["packages"]
+        if not isinstance(packages, list):
+            raise HttpError(422, "validation_failed", "packages must be a list")
+        running, seen = {}, set()
+        for one in packages:
+            exact_fields(one, {"package", "version"}, "package entry")
+            check_name(one["package"])
+            check_version(one["version"])
+            if one["package"] in seen:
+                raise HttpError(422, "validation_failed",
+                               f"package {one['package']!r} is listed twice")
+            seen.add(one["package"])
+            running[one["package"]] = one["version"]
+        return {"day": day, "running": running}
+
+    def _mutate_scan(self, ids, parsed):
+        service = self.service
+        deployment_id = ids[0]
+        day, running = parsed["day"], parsed["running"]
+        self._stale(day)
+        for package, version in running.items():
+            if not service.is_released(package, version):
+                raise HttpError(409, "unknown_release",
+                                f"{package} {version} has no release")
+        service.db.execute("INSERT INTO scans (deployment_id, day, packages) "
+                           "VALUES (?,?,?)",
+                           (deployment_id, day,
+                            json.dumps([{"package": p, "version": v}
+                                        for p, v in sorted(running.items())])))
+        service.recompute([deployment_id], day)
+        self._accept(day)
+        return 200, {"deployment": service.deployment_record(deployment_id)}
+
+    def _validate_change(self, ids, body):
+        if not isinstance(body, dict):
+            bad("change must be an object")
+        extra = sorted(set(body) - {"day", "criticality", "windows"})
+        if extra:
+            bad(f"change: unexpected field(s) {extra}")
+        if "day" not in body:
+            bad("change: missing 'day'")
+        day = check_day(body["day"])
+        criticality = body.get("criticality")
+        windows = body.get("windows")
+        if criticality is None and windows is None:
+            raise HttpError(422, "validation_failed",
+                            "a change carries criticality or windows")
+        if criticality is not None:
+            if not is_int(criticality) or not 1 <= criticality <= 5:
+                raise HttpError(422, "validation_failed",
+                                "criticality must be an integer from 1 to 5")
+        if windows is not None:
+            windows = check_windows(windows)
+        return {"day": day, "criticality": criticality, "windows": windows}
+
+    def _mutate_change(self, ids, parsed):
+        service = self.service
+        deployment_id = ids[0]
+        day, criticality, windows = parsed["day"], parsed["criticality"], parsed["windows"]
+        self._stale(day)
+        if criticality is not None:
+            service.db.execute("UPDATE deployments SET criticality=? "
+                               "WHERE deployment_id=?", (criticality, deployment_id))
+        if windows is not None:
+            service.db.execute("UPDATE deployments SET windows=? WHERE deployment_id=?",
+                               (json.dumps(windows), deployment_id))
+        service.db.execute("INSERT INTO deploy_changes "
+                           "(deployment_id, day, criticality, windows) VALUES (?,?,?,?)",
+                           (deployment_id, day, criticality,
+                            json.dumps(windows) if windows is not None else None))
+        self._accept(day)
+        return 200, {"deployment": service.deployment_record(deployment_id)}
+
+    def _validate_token(self, ids, body):
+        if not isinstance(body, dict):
+            bad("token request must be an object")
+        extra = sorted(set(body) - {"role", "team_id", "token", "day"})
+        if extra:
+            bad(f"token request: unexpected field(s) {extra}")
+        for name in ("token", "day"):
+            if name not in body:
+                bad(f"token request: missing {name!r}")
+        if ("role" in body) == ("team_id" in body):
+            raise HttpError(422, "validation_failed",
+                            "name exactly one of role or team_id")
+        token = body["token"]
+        if not isinstance(token, str) or not token:
+            raise HttpError(422, "validation_failed", "token must be a non-empty string")
+        day = check_day(body["day"])
+        if "role" in body:
+            role = body["role"]
+            if role not in ("feed", "scanner"):
+                raise HttpError(422, "validation_failed", "role must be feed or scanner")
+            caller, team_id = role, None
+        else:
+            check_id(body["team_id"])
+            caller, team_id = f"team:{body['team_id']}", body["team_id"]
+        return {"caller": caller, "team_id": team_id, "token": token, "day": day}
+
+    def _mutate_token(self, ids, parsed):
+        service = self.service
+        caller, team_id = parsed["caller"], parsed["team_id"]
+        token, day = parsed["token"], parsed["day"]
+        self._stale(day)
+        if team_id is not None and not service.deployment_team(team_id):
+            raise HttpError(404, "not_found", f"no team {team_id!r}")
+        if service.db.execute("SELECT 1 FROM token_history WHERE token=?",
+                              (token,)).fetchone() is not None:
+            raise HttpError(409, "token_taken",
+                            f"token {token!r} is held or has been held")
+        service.db.execute("DELETE FROM tokens WHERE caller=?", (caller,))
+        service.db.execute("INSERT INTO tokens (token, caller) VALUES (?,?)",
+                           (token, caller))
+        service.db.execute("INSERT INTO token_history (token, caller, day) "
+                           "VALUES (?,?,?)", (token, caller, day))
+        self._accept(day)
+        return 200, {"token": {"team_id": team_id, "day": day}}
+
+    def _validate_plan(self, ids, body):
+        exact_fields(body, {"day", "slots"}, "plan")
+        day = check_day(body["day"])
+        slots = body["slots"]
+        if not is_int(slots) or not 0 <= slots <= 1000:
+            raise HttpError(422, "validation_failed",
+                            "slots must be an integer from 0 to 1000")
+        return {"day": day, "slots": slots}
+
+    def _mutate_plan(self, ids, parsed):
+        service = self.service
+        day, slots = parsed["day"], parsed["slots"]
+        self._stale(day)
+        if service.db.execute("SELECT 1 FROM plans WHERE day=?", (day,)).fetchone():
+            raise HttpError(409, "already_planned", f"day {day} already has a plan")
+        upgrades = service.make_plan(day, slots)
+        service.db.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?,?,?)",
+                           (day, slots, json.dumps(upgrades)))
+        self._accept(day)
+        return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+
+
+# ---- entry point -------------------------------------------------------------------------
+
+def database_path() -> str:
+    given = os.environ.get("EXPOSURE_DB")
+    if given:
+        return given
+    for base in ("/data", os.path.join(tempfile.gettempdir(), "exposure-data")):
+        try:
+            os.makedirs(base, exist_ok=True)
+            probe = os.path.join(base, ".write-probe")
+            with open(probe, "a"):
+                pass
+            os.remove(probe)
+            return os.path.join(base, "exposure.db")
+        except OSError:
+            continue
+    return os.path.join(tempfile.gettempdir(), "exposure.db")
+
+
+def main():
+    port = int(os.environ.get("PORT", "8080"))
+    Handler.service = Service(database_path())
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
