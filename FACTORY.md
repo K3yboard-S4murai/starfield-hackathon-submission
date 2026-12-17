@@ -45,3 +45,20 @@ tokens each model consumed.
 - `room.json` — the full session log of the room.
 - `usage.json` — token usage per model, no transcript leaves the machine.
 - `mandates/` — one per seat, each naming the harness and model.
+
+## Result, time, and cost
+
+The submitted run finished all four stages. The Verifier reported S1, S2, S3, and S4
+PASS in isolated mode, each with `failing_clause_ids: []`; Scribe closed the loop and
+Planner confirmed no open tasks remained. The run took about 32 hours of wall-clock
+time, from the morning of Dec 15 to 6:05 PM CST on Dec 16, 2026.
+
+Model spend was **$0 billed**: every seat used the same locally served open-weight
+model through Strata/OpenCode, so there was no hosted API charge. `usage.json`
+records 19 sessions, 3,217,556 input tokens, 108,341,760 cache-read tokens, and
+465,495 output tokens.
+
+The main recovery mechanism is separation of duties: Builder cannot declare its own
+work green, Verifier does not edit files and must report failing clauses exactly, and
+the next stage does not start until the Verifier's verdict is on disk. That kept a bad
+result from being promoted by the seat that produced it.
